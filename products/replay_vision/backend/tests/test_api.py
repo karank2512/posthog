@@ -5085,6 +5085,15 @@ class TestScannerSpend(_VisionAPITestCase):
         self.assertNotIn("replay_off", {row["status"] for row in denied.values()})
         recordings_denied.delete()
 
+        # Nor does a key whose scopes stop short of recordings, even though its owner can read them.
+        key = generate_random_token_personal()
+        PersonalAPIKey.objects.create(
+            label="scanner-read-only", user=self.user, secure_value=hash_key_value(key), scopes=["replay_scanner:read"]
+        )
+        scoped = self.client.get(self.scanners_url, HTTP_AUTHORIZATION=f"Bearer {key}")
+        self.assertEqual(scoped.status_code, 200, scoped.json())
+        self.assertNotIn("replay_off", {row["status"] for row in scoped.json()["results"]})
+
         self.team.session_recording_opt_in = True
         self.team.save()
         with patch("products.replay_vision.backend.api.scanners.has_recent_recordings", return_value=True):

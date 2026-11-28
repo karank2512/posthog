@@ -53,7 +53,7 @@ from posthog.models.tag import tagify
 from posthog.models.tagged_item import TaggedItem
 from posthog.models.team import Team
 from posthog.models.user import User
-from posthog.permissions import get_authenticator_scopes, is_scout_sandbox_request
+from posthog.permissions import get_authenticator_scopes, is_scout_sandbox_request, scopes_caller_lacks
 from posthog.rate_limit import (
     AIBurstRateThrottle,
     AISustainedRateThrottle,
@@ -1032,7 +1032,8 @@ class ReplayScannerSerializer(TaggedItemSerializerMixin, UserAccessControlSerial
             budget = self._scanner_budget(scanner)
             # Project-wide checks are skipped for a scanner that can't scan anyway, so an off page reads nothing.
             can_scan = scanner.enabled and scanner.sampling_rate > 0
-            presence = self._page_observation_presence(scanner).get(scanner.id)
+            # Whether a scanner matched anything describes recordings too.
+            presence = self._page_observation_presence(scanner).get(scanner.id) if self._can_read_recordings() else None
             statuses[scanner.id] = scanner_status(
                 ScannerStatusInputs(
                     enabled=scanner.enabled,
@@ -1067,10 +1068,14 @@ class ReplayScannerSerializer(TaggedItemSerializerMixin, UserAccessControlSerial
     def _can_read_recordings(self) -> bool:
         if "_can_read_recordings" not in self.context:
             request = self.context.get("request")
-            # No request means internal serialization, which has no viewer to withhold the status from.
-            self.context["_can_read_recordings"] = request is None or authorization.check(
-                resource=Resource(type=ResourceType.SESSION_RECORDING, project_id=self.context["get_team"]().id),
-                action=Action.VIEW,
+            # No request means internal serialization, which has no viewer to withhold the status from. Both the
+            # user's access and the credential's scopes count, so a key without the recordings scope learns nothing.
+            self.context["_can_read_recordings"] = request is None or (
+                not scopes_caller_lacks(request, ["session_recording:read"])
+                and authorization.check(
+                    resource=Resource(type=ResourceType.SESSION_RECORDING, project_id=self.context["get_team"]().id),
+                    action=Action.VIEW,
+                )
             )
         return self.context["_can_read_recordings"]
 
