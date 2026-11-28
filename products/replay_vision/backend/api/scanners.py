@@ -69,6 +69,9 @@ from products.access_control.backend.presentation.access_control import (
     AccessControlViewSetMixin,
     UserAccessControlSerializerMixin,
 )
+from products.authorization.backend.facade import api as authorization
+from products.authorization.backend.facade.contracts import Resource
+from products.authorization.backend.facade.enums import Action, ResourceType
 from products.replay_vision.backend.api.cloud_only import ReplayVisionCloudOnly
 from products.replay_vision.backend.api.errors import ReplayVisionErrorSerializer
 from products.replay_vision.backend.api.filters import (
@@ -1063,9 +1066,11 @@ class ReplayScannerSerializer(TaggedItemSerializerMixin, UserAccessControlSerial
 
     def _can_read_recordings(self) -> bool:
         if "_can_read_recordings" not in self.context:
-            access = self.user_access_control
-            self.context["_can_read_recordings"] = access is None or access.check_access_level_for_resource(
-                "session_recording", required_level="viewer"
+            request = self.context.get("request")
+            # No request means internal serialization, which has no viewer to withhold the status from.
+            self.context["_can_read_recordings"] = request is None or authorization.check(
+                resource=Resource(type=ResourceType.SESSION_RECORDING, project_id=self.context["get_team"]().id),
+                action=Action.VIEW,
             )
         return self.context["_can_read_recordings"]
 
