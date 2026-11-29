@@ -117,7 +117,8 @@ export function ImportDashboardDialog({
                     <Button variant="outline" onClick={close} data-attr="dashboard-v2-import-cancel">
                         Cancel
                     </Button>
-                    {/* TODO(https://github.com/PostHog/posthog/pull/142503): save the board once boards are stored. */}
+                    {/* TODO(https://github.com/PostHog/posthog/pull/144039): offer opening the import as a new board. Until then it
+                        replaces the open board, and a saved board saves the import over itself. */}
                     <Button
                         variant="primary"
                         disabledReason={
