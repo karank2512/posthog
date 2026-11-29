@@ -411,6 +411,7 @@ class MetricsQueryRunner(TailRefreshMixin, AnalyticsQueryRunner[MetricsQueryResp
             "precompute_provenance": _EVENT_PROVENANCE[self._provenance.mode],
             # A sampled run queues its shadow check. The result comes on a `metrics precompute shadow checked` event.
             "precompute_shadow_checked": self._shadow_scheduled,
+            "precompute_reasons": list(self._provenance.reasons),
         }
 
     @cached_property
