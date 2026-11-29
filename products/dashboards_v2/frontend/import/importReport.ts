@@ -1,10 +1,12 @@
-import type { PanelQuery } from '../dashboard/dashboardSchema'
-import type { ContentPanel, Dashboard, TilePlace, TimeRange, Tile } from '../dashboard/dashboardTypes'
+import type { Dashboard, TilePlace, Tile } from '../dashboard/document/dashboardTypes'
+import type { TimeRange } from '../filters/time/timeRangeSchema'
 import type { ChartConfig, ChartTarget } from '../panels/chart/chartSpec'
 import { barSpec } from '../panels/chart/viz/bar/barSpec'
 import { lineSpec } from '../panels/chart/viz/line/lineSpec'
-import { statSpec } from '../panels/chart/viz/stat/statSpec'
+import { metricSpec } from '../panels/chart/viz/metric/metricSpec'
+import type { ContentPanel, SavedPanel } from '../panels/core/panelSchema'
 import { markdownSpec } from '../panels/markdown/markdownSpec'
+import type { PanelQuery } from '../query/querySchema'
 
 export type ImportSource = 'grafana' | 'grafana-v2' | 'newrelic'
 
@@ -126,6 +128,12 @@ export function idMaker(prefix: string): (title: string) => string {
     }
 }
 
+/** Text from an export, made safe to put inside one line of a note's markdown. */
+export const inline = (value: unknown): string =>
+    String(value)
+        .replace(/[`\r\n]+/g, ' ')
+        .trim()
+
 // Long queries would make a note taller than any tile it replaces.
 const MAX_NOTE_QUERY = 1500
 
@@ -141,7 +149,7 @@ export function notePanel(
     title: string | undefined,
     heading: string,
     queries: { language: string; text: string }[]
-): ContentPanel {
+): SavedPanel {
     const original = queries.map((query) => fence(query.language, query.text)).join('\n\n')
     return {
         type: 'markdown',
@@ -194,7 +202,7 @@ const MIN_SIZES: Record<string, { minW: number; minH: number }> = {
     markdown: markdownSpec.size,
     line: lineSpec.size,
     bar: barSpec.size,
-    stat: statSpec.size,
+    metric: metricSpec.size,
 }
 
 /**

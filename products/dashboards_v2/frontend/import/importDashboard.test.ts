@@ -1,5 +1,5 @@
-import type { Tile } from '../dashboard/dashboardTypes'
-import { validateDashboard } from '../dashboard/validateDashboard'
+import type { Tile } from '../dashboard/document/dashboardTypes'
+import { validateDashboard } from '../dashboard/document/validateDashboard'
 import { DEFAULT_PANELS } from '../panels/defaultPanels'
 import { type ImportResult, importDashboard } from './importDashboard'
 import { grafanaClassic, grafanaV2, newRelic } from './importFixtures'
@@ -52,7 +52,7 @@ describe('importDashboard', () => {
         expect(result.dashboard.time).toEqual({ from: 'now-24h', to: 'now' })
         expect(tiles['Success rate'].panel.config).toEqual({
             query: { language: 'promql', query: 'sum(rate(checkout_ok_total)) / sum(rate(checkout_total))' },
-            viz: { type: 'stat', options: { format: 'percentage' } },
+            viz: { type: 'metric', options: { format: 'percentage' } },
         })
         expect(tiles['Requests by route'].panel.config.targets).toEqual([
             {
@@ -228,6 +228,13 @@ describe('importDashboard', () => {
         expect(validateDashboard(result.dashboard, DEFAULT_PANELS)).toEqual([])
     })
 
+    it('reads a bounded number of targets from a panel', () => {
+        const targets = Array.from({ length: 500 }, (_, i) => ({ refId: `q${i}`, expr: 'up' }))
+        const result = imported({ title: 'T', panels: [panelWith({ targets })] })
+        expect(result.report.queries.total).toBe(104)
+        expect(result.report.tiles[0].reasons).toContain('Only the first 104 of its 500 queries are read.')
+    })
+
     it('reads plugin identifiers from a v2alpha1 export', () => {
         const result = imported({
             elements: {
@@ -263,7 +270,7 @@ describe('importDashboard', () => {
                 language: 'hogql',
                 query: "select count() as count from events where event = 'OrderPlaced' and {filters}",
             },
-            viz: { type: 'stat' },
+            viz: { type: 'metric' },
         })
         expect(tiles['Orders by plan'].panel.config.viz).toEqual({ type: 'bar', options: { stack: true } })
         expect(tiles['Last half hour'].panel.config.time).toEqual({ from: 'now-30m', to: 'now' })
@@ -316,6 +323,13 @@ describe('importDashboard', () => {
         ],
     ])('keeps a %s whose type is named like an object property as a note', (_name, input) => {
         expect(statuses(imported(input))).toEqual({ Odd: 'unsupported' })
+    })
+
+    it('keeps markdown in a New Relic visualization id out of the note heading', () => {
+        const widget = { title: 'Odd', visualization: { id: 'viz.x\n```\n# Injected' }, rawConfiguration: {} }
+        const result = imported({ name: 'Odd', pages: [{ name: 'Page', widgets: [widget] }] })
+
+        expect(byTitle(result)['Odd'].panel.config.text).toContain('**Not supported yet:** `viz.x # Injected`')
     })
 
     it('gives each column of a New Relic line chart its own query and leaves out a query with another time range', () => {

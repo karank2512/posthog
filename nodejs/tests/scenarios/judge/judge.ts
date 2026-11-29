@@ -62,7 +62,15 @@ export interface Judge {
         run: RunEvidence,
         signal?: AbortSignal
     ): Promise<InvariantResult[]>
-    evidence(): { journal: JournalEntry[]; truth: TruthRecord[]; fetchRetries: number; unread?: string }
+    evidence(): {
+        journal: JournalEntry[]
+        truth: TruthRecord[]
+        truthFrom: number
+        fetchRetries: number
+        unread?: string
+        unsettled?: string
+        horizonAt?: number
+    }
 }
 
 export type JudgeOptions = {
@@ -288,8 +296,11 @@ export function createJudge({
         evidence: () => ({
             journal: [...journal],
             truth: [...truth],
+            truthFrom,
             fetchRetries,
             ...(unread !== undefined && { unread }),
+            ...(unsettled !== undefined && { unsettled }),
+            ...(horizon !== undefined && 'at' in horizon && { horizonAt: horizon.at }),
         }),
     }
 }

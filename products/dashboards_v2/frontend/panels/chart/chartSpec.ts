@@ -1,19 +1,35 @@
 import { z } from 'zod'
 
-import { type PanelQuery, timeRangeSchema, panelQuerySchema } from '../../dashboard/dashboardSchema'
-import type { TimeRange } from '../../dashboard/dashboardTypes'
-import { UNKNOWN_PANEL_SIZE, type PanelSpec } from '../panelSpec'
+import { timeRangeSchema, type TimeRange } from '../../filters/time/timeRangeSchema'
+import { type PanelQuery, panelQuerySchema } from '../../query/querySchema'
+import { UNKNOWN_PANEL_SIZE, type PanelSpec } from '../core/panelSpec'
+import { areaSpec } from './viz/area/areaSpec'
+import { barSpec } from './viz/bar/barSpec'
+import { barListSpec } from './viz/barList/barListSpec'
+import { boxPlotSpec } from './viz/boxPlot/boxPlotSpec'
+import { comboSpec } from './viz/combo/comboSpec'
+import { flameGraphSpec } from './viz/flameGraph/flameGraphSpec'
+import { funnelSpec } from './viz/funnel/funnelSpec'
+import { gaugeSpec } from './viz/gauge/gaugeSpec'
+import { heatmapSpec } from './viz/heatmap/heatmapSpec'
+import { lineSpec } from './viz/line/lineSpec'
+import { metricSpec } from './viz/metric/metricSpec'
+import { pieSpec } from './viz/pie/pieSpec'
+import { proportionSpec } from './viz/proportion/proportionSpec'
+import { sankeySpec } from './viz/sankey/sankeySpec'
+import { scatterSpec } from './viz/scatter/scatterSpec'
+import { slopeSpec } from './viz/slope/slopeSpec'
 import type { VizSpec } from './vizTypes'
 
 /** One of the queries a chart draws together, such as a latency series next to the deploys that explain it. */
-export interface ChartTarget {
+export type ChartTarget = {
     refId: string
     query: PanelQuery
     /** Names each series the query returns. `{{label}}` is replaced with that series' value of `label`. */
     legend?: string
 }
 
-export interface ChartConfig {
+export type ChartConfig = {
     query?: PanelQuery
     targets?: ChartTarget[]
     /** How the result is drawn. Changing it never changes the data. */
@@ -32,6 +48,11 @@ const chartTargetSchema = z.strictObject({
     legend: z.string().max(1000).optional(),
 })
 
+// PromQL and LogQL text carries no range, so without one around the chart the query has no window to run on.
+export function hasNoOwnRange(target: ChartTarget): boolean {
+    return target.query.language === 'promql' || target.query.language === 'logql'
+}
+
 export function chartTargets(config: ChartConfig): ChartTarget[] {
     if (config.targets) {
         return config.targets
@@ -39,12 +60,8 @@ export function chartTargets(config: ChartConfig): ChartTarget[] {
     return config.query ? [{ refId: 'A', query: config.query }] : []
 }
 
-/**
- * A panel that runs one query and draws it as one of `vizTypes`. The add menu offers one "Chart" item, which starts
- * as a line chart, and the tile's "Chart type" menu switches it to any other kind.
- */
-export function chartSpec(vizTypes: VizSpec[]): PanelSpec<ChartConfig> {
-    const firstType = vizTypes.find((viz) => viz.type === 'line')?.type ?? vizTypes[0]?.type ?? 'line'
+/** A panel that runs one query and draws it as one of `vizTypes`. The tile's "Chart type" menu switches the kind. */
+export function chartSpec(vizTypes: VizSpec[]): PanelSpec<ChartConfig, 'chart'> {
     const vizSchemas = vizTypes.map((viz) =>
         // Missing options are read as `{}`, so they are checked as `{}` too.
         z.strictObject({
@@ -54,28 +71,20 @@ export function chartSpec(vizTypes: VizSpec[]): PanelSpec<ChartConfig> {
     )
     return {
         type: 'chart',
-        addMenuItems: [
-            {
-                label: 'Chart',
-                // TODO(2026-11-23): Replace this hardcoded query with one the person picks when they add the tile.
-                // The query is temporary. It gives the add menu a panel to insert before a query picker exists.
-                create: () => ({
-                    type: 'chart',
-                    title: 'New chart',
-                    config: {
-                        query: { language: 'hogql', query: 'select count() from events' },
-                        viz: { type: firstType },
-                    },
-                }),
-            },
-        ],
         size: UNKNOWN_PANEL_SIZE,
         sizeFor: (panel) => vizTypes.find((viz) => viz.type === panel.config?.viz?.type)?.size ?? UNKNOWN_PANEL_SIZE,
         configSchema: z
             .strictObject({
                 query: panelQuerySchema.optional(),
                 targets: z.array(chartTargetSchema).min(1).max(MAX_CHART_TARGETS).optional(),
-                viz: vizSchemas.length > 0 ? z.union(vizSchemas) : z.never(),
+                // Documents saved before the rename still say `stat`.
+                viz: z.preprocess(
+                    (viz) =>
+                        viz && typeof viz === 'object' && (viz as { type?: unknown }).type === 'stat'
+                            ? { ...viz, type: 'metric' }
+                            : viz,
+                    vizSchemas.length > 0 ? z.union(vizSchemas) : z.never()
+                ),
                 time: timeRangeSchema.optional(),
             })
             .refine((config) => (config.query === undefined) !== (config.targets === undefined), {
@@ -87,7 +96,26 @@ export function chartSpec(vizTypes: VizSpec[]): PanelSpec<ChartConfig> {
                     new Set(config.targets?.map((target) => target.refId)).size === (config.targets?.length ?? 0),
                 { message: "Each of a chart's targets needs its own refId", path: ['targets'] }
             ),
-        refreshes: true,
-        appearance: { backgroundColor: true },
+        allowedCustomizations: ['backgroundColor'],
     }
 }
+
+/** Every built-in kind of chart, without components, so code outside the browser can validate a document. */
+export const BUILT_IN_VIZ_SPECS = [
+    metricSpec,
+    lineSpec,
+    barSpec,
+    areaSpec,
+    comboSpec,
+    pieSpec,
+    barListSpec,
+    proportionSpec,
+    funnelSpec,
+    gaugeSpec,
+    heatmapSpec,
+    scatterSpec,
+    boxPlotSpec,
+    slopeSpec,
+    sankeySpec,
+    flameGraphSpec,
+] as VizSpec[]

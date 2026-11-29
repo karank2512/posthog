@@ -28,6 +28,7 @@ Environment (all default empty — the runner is a no-op until configured):
 | `AI_GATEWAY_URL` / `AI_GATEWAY_API_KEY`    | Existing gateway settings; enable the Claude + OpenAI engines.                                                                 |
 | `EXA_API_KEY`                              | Enables the Exa engine.                                                                                                        |
 | `AEO_PERPLEXITY_ENABLED`                   | Default false. Runs Perplexity via the gateway once legal signs off; dry-run steps in [Perplexity engine](#perplexity-engine). |
+| `AEO_SETUP_MODEL`                          | Model for setup's site research and prompt writing (default `claude-haiku-5-5`, faster than the engines' model).               |
 | `AEO_ANTHROPIC_MODEL` / `AEO_OPENAI_MODEL` | Engine model overrides.                                                                                                        |
 | `AEO_PERPLEXITY_MODEL`                     | Perplexity model on the gateway (default `posthog/perplexity/sonar`, the gateway id for Perplexity's `perplexity/sonar`).      |
 
@@ -123,7 +124,7 @@ A project with no setting for an engine gets its default, so only the engines so
 
 - The web-search engines (Claude, OpenAI, Perplexity, Exa) default to on and daily. An engine the deployment cannot run (no gateway, no Exa key, or the Perplexity gate off) never runs, whatever its setting says.
 - `claude-no-search` and `openai-no-search` send the same model the prompt without its web search tool, so the answer comes from training data alone. They default to off. They are their own engines, so they get their own column wherever engines are split.
-- A daily engine checks every due prompt. A weekly engine checks a prompt on the run day whose UTC weekday equals a SHA-256 hash of its id modulo 7, so about a seventh of the set runs each day and a prompt keeps its day. A dispatch that resumes a killed run skips the weekly engines a prompt already has a check from that run day.
+- A daily engine checks every due prompt. A weekly engine checks a prompt on the run day whose UTC weekday equals a SHA-256 hash of its id modulo 7, so about a seventh of the set runs each day and a prompt keeps its day. An engine set to every 72 hours does the same over a 3-day period, so about a third of the set runs each day. A dispatch that resumes a killed run skips the weekly engines a prompt already has a check from that run day.
 - A no-search check stores `mode = 'no_search'`, the answer text, and empty citations, retrieved URLs and searches. It is never `cited`, so only the mention rate and sentiment apply.
 - The overview, rankings, gaps, opportunities, the "needs improvement" filter and the prompt page KPIs read web-search checks only. A prompt's per-engine stats, check history and the prompts table show every engine, no-search ones included.
 
@@ -153,6 +154,36 @@ Without `--dry-run` it refuses Perplexity until `AEO_PERPLEXITY_ENABLED` is on.
 ```bash
 python manage.py run_aeo_citation_checks --team-id <id> --engines perplexity --limit 50 --dry-run
 ```
+
+## Local development without a gateway token
+
+A fake gateway answers every call the product makes, so setup, the engines and every tab run on the local stack with no AI gateway token.
+The answers are invented from the request and seeded by it: the same request gets the same answer, different prompts get different ones, and a share of the engine answers fail or leave the site uncited, so each state of the page appears.
+Accuracy is not the point; the data only has to look plausible.
+
+Start it from the repository root, inside the dev environment:
+
+```bash
+hogli start:aeo:fake-gateway   # or: python -m products.aeo.backend.dev.fake_gateway
+```
+
+It listens on `http://localhost:8080/v1`, the dev default for `AI_GATEWAY_URL`, so a stack started without the `ai_gateway` capability and without `AI_GATEWAY_URL` in its environment uses it as is.
+A stack that carries a real `AI_GATEWAY_URL` and `AI_GATEWAY_API_KEY`, from `.env.local` or from the shell that started it, keeps paying for real calls until it is pointed at the fake.
+Put these in `.env.local`, make sure the shell does not override them, then stop the stack and start it again with `hogli start` or `bin/start`.
+Restarting the `backend`, `celery-worker` and `temporal-worker` units is not enough: the launcher reads `.env.local` once and hands that environment to every unit it restarts.
+
+```bash
+AI_GATEWAY_URL=http://localhost:8080/v1
+AI_GATEWAY_API_KEY=phs_fake
+```
+
+`GET http://localhost:8080/` shows the mode and the sites set up so far, which the engine answers cite.
+
+- **Latency.** Each request sleeps 100 ms by default, enough for the wizard's progress states to show and quick enough for an automated check of the flow. `--realistic` (or `FAKE_GATEWAY_DELAY_MS=800-3000`) sleeps a random time in that range instead, which is what a person sees with the real gateway. `FAKE_GATEWAY_DELAY_MS` or `--delay-ms` takes a fixed number of milliseconds or a range.
+- **Failures on demand.** A site whose domain contains `fail` fails its setup calls with a 500; one containing `unreadable` answers without JSON. The engine answers fail on their own for a few prompts.
+- **Record and replay.** `--record` forwards each call to the real gateway with the token in `~/.ai-gateway-token.json` (never printed or logged) and stores the answers under `.posthog/aeo-fake-gateway/`, keyed by the request. Because that spends real credits, record mode listens on the loopback interface only and answers a call only when its bearer token matches `FAKE_GATEWAY_API_KEY`, so set that variable to a secret and put the same value in `AI_GATEWAY_API_KEY`. `--replay` serves the kept answers back and generates an answer for any request that was never recorded.
+- **Browsers are refused.** Every mode answers 403 to a request that carries `Origin` or `Sec-Fetch-Mode`, and 413 to a body over 2 MB, so a web page cannot drive the fake. The stack's server-side calls send neither header.
+- **Tests.** `products/aeo/backend/test/test_fake_gateway.py` runs the builders through the real parsers in `engines.py`, `suggestions.py` and `keyword_suggestions.py`, so a parser change breaks the fake loudly.
 
 ## The table
 

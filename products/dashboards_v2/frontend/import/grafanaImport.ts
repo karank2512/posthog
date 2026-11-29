@@ -1,7 +1,7 @@
-import { MAX_QUERY_TEXT, type PanelQuery, panelQuerySchema } from '../dashboard/dashboardSchema'
-import { type Dashboard, GRID, type GridTab, type Tile } from '../dashboard/dashboardTypes'
+import { type Dashboard, GRID, type GridTab, type Tile } from '../dashboard/document/dashboardTypes'
 import type { ChartConfig } from '../panels/chart/chartSpec'
-import type { StatOptions } from '../panels/chart/viz/stat/statSpec'
+import type { MetricOptions } from '../panels/chart/viz/metric/metricSpec'
+import { MAX_QUERY_TEXT, type PanelQuery, panelQuerySchema } from '../query/querySchema'
 import { fromV2 } from './grafanaV2'
 import {
     type ImportResult,
@@ -14,6 +14,7 @@ import {
     chartPanel,
     idMaker,
     importedTile,
+    inline,
     isBoardTime,
     notePanel,
     reportBuilder,
@@ -43,10 +44,10 @@ const VIZ: Record<string, { type: string; lossy?: string }> = {
     timeseries: { type: 'line' },
     graph: { type: 'line' },
     barchart: { type: 'bar' },
-    stat: { type: 'stat' },
-    singlestat: { type: 'stat' },
-    gauge: { type: 'stat', lossy: 'There is no gauge chart yet, so it shows as a number.' },
-    bargauge: { type: 'stat', lossy: 'There is no bar gauge yet, so it shows as a number.' },
+    stat: { type: 'metric' },
+    singlestat: { type: 'metric' },
+    gauge: { type: 'metric', lossy: 'There is no gauge chart yet, so it shows as a number.' },
+    bargauge: { type: 'metric', lossy: 'There is no bar gauge yet, so it shows as a number.' },
     table: { type: 'bar', lossy: 'There is no table chart yet, so it shows as bars.' },
     'table-old': { type: 'bar', lossy: 'There is no table chart yet, so it shows as bars.' },
     piechart: { type: 'bar', lossy: 'There is no pie chart yet, so it shows as bars.' },
@@ -82,7 +83,7 @@ const toRows = (grafanaRows: number): number => Math.round((grafanaRows * GRAFAN
 const int = (value: unknown, fallback: number): number =>
     Number.isFinite(Number(value)) ? Math.round(Number(value)) : fallback
 
-function statFormat(unit: unknown): StatOptions['format'] | undefined {
+function metricFormat(unit: unknown): MetricOptions['format'] | undefined {
     if (unit === 'percent' || unit === 'percentunit') {
         return 'percentage'
     }
@@ -118,11 +119,6 @@ function variableValue(variable: Json): string | undefined {
         ? values.map(escapeRegex).join('|')
         : escapeString(values[0])
 }
-
-const inline = (value: unknown): string =>
-    String(value)
-        .replace(/[`\r\n]+/g, ' ')
-        .trim()
 
 interface Converter {
     report: ReportBuilder
@@ -241,12 +237,25 @@ function unrunnableQuery(
     return { language: /sql/i.test(language) ? 'sql' : '', text: `-- ${refId} · ${language}\n${text}` }
 }
 
-function uniqueRefId(refId: string, used: Set<string>): string {
-    let id = refId.slice(0, MAX_REF_ID)
-    for (let n = 2; used.has(id); n++) {
-        id = `${refId.slice(0, MAX_REF_ID - String(n).length - 1)}-${n}`
+// Far more than a chart keeps, so the cap only bites on a crafted export, and every per-target step stays bounded.
+const MAX_READ_TARGETS = MAX_TARGETS * 4
+
+interface RefIds {
+    used: Set<string>
+    // The next suffix to try for each shortened refId, so many targets that shorten alike don't rescan from 2.
+    next: Map<string, number>
+}
+
+function uniqueRefId(refId: string, refIds: RefIds): string {
+    const base = refId.slice(0, MAX_REF_ID)
+    let id = base
+    let n = refIds.next.get(base) ?? 2
+    while (refIds.used.has(id)) {
+        id = `${base.slice(0, MAX_REF_ID - String(n).length - 1)}-${n}`
+        n++
     }
-    used.add(id)
+    refIds.next.set(base, n)
+    refIds.used.add(id)
     return id
 }
 
@@ -259,12 +268,16 @@ function convertTargets(
     const targets: ImportedTarget[] = []
     const skipped: OriginalQuery[] = []
     const panelType = converter.datasourceType(panel.datasource)
-    const usedRefIds = new Set<string>()
-    for (const [index, target] of (Array.isArray(panel.targets) ? panel.targets : []).entries()) {
+    const refIds: RefIds = { used: new Set(), next: new Map() }
+    const all: Json[] = Array.isArray(panel.targets) ? panel.targets : []
+    if (all.length > MAX_READ_TARGETS) {
+        reasons.push(`Only the first ${MAX_READ_TARGETS} of its ${all.length} queries are read.`)
+    }
+    for (const [index, target] of all.slice(0, MAX_READ_TARGETS).entries()) {
         if (!target || typeof target !== 'object' || target.hide) {
             continue
         }
-        const refId = uniqueRefId(String(target.refId ?? String.fromCharCode(65 + index)), usedRefIds)
+        const refId = uniqueRefId(String(target.refId ?? String.fromCharCode(65 + index)), refIds)
         const expr = typeof target.expr === 'string' ? target.expr : undefined
         if (expr !== undefined && !expr.trim()) {
             continue
@@ -296,16 +309,16 @@ function droppedSettings(panel: Json, vizType: string): string[] {
         reasons.push(`Grafana transformations (${ids.join(', ')}) aren't applied.`)
     }
     const calcs = panel.options?.reduceOptions?.calcs
-    if (vizType === 'stat' && Array.isArray(calcs) && calcs.length && !LATEST_REDUCERS.has(String(calcs[0]))) {
+    if (vizType === 'metric' && Array.isArray(calcs) && calcs.length && !LATEST_REDUCERS.has(String(calcs[0]))) {
         reasons.push(`It showed the ${calcs[0]} of each series in Grafana. Here it shows the latest value.`)
     }
     return reasons
 }
 
 function chartViz(panel: Json, vizType: string, unit: unknown): ChartConfig['viz'] {
-    const format = vizType === 'stat' ? statFormat(unit) : undefined
+    const format = vizType === 'metric' ? metricFormat(unit) : undefined
     if (format) {
-        return { type: 'stat', options: { format } }
+        return { type: 'metric', options: { format } }
     }
     return panel.fieldConfig?.defaults?.custom?.stacking?.mode === 'normal' && vizType === 'bar'
         ? { type: 'bar', options: { stack: true } }
@@ -334,8 +347,8 @@ function convertPanel(panel: Json, converter: Converter, top: number): Tile {
 
     const viz = own(VIZ, String(panel.type))
     const unit = panel.fieldConfig?.defaults?.unit ?? panel.format
-    // Grafana's `percent` is already 0 to 100, but the stat's percentage format multiplies by 100.
-    const scaleToFraction = viz?.type === 'stat' && unit === 'percent'
+    // Grafana's `percent` is already 0 to 100, but the metric's percentage format multiplies by 100.
+    const scaleToFraction = viz?.type === 'metric' && unit === 'percent'
     const { targets, skipped } = convertTargets(panel, scaleToFraction, converter, reasons)
 
     if (!viz) {

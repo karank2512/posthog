@@ -58,10 +58,13 @@ export const deliveryKey = (unitId: string, actionId: string): string => `${unit
 
 const ERROR_TYPES_THE_EMAIL_SERVICE_RETRIES = ['TooManyRequestsException', 'ThrottlingException']
 
-const isAccepted = (status: number): boolean => status >= 200 && status < 300
+export const isAccepted = (status: number): boolean => status >= 200 && status < 300
 
-const isNotRetriedByTheEmailService = ({ status, detail }: TruthRecord): boolean =>
-    status >= 400 && status < 500 && !ERROR_TYPES_THE_EMAIL_SERVICE_RETRIES.includes(detail.errorType ?? '')
+export const isThrottled = ({ detail }: TruthRecord): boolean =>
+    ERROR_TYPES_THE_EMAIL_SERVICE_RETRIES.includes(detail.errorType ?? '')
+
+const isNotRetriedByTheEmailService = (record: TruthRecord): boolean =>
+    record.status >= 400 && record.status < 500 && !isThrottled(record)
 
 const isNotRetriedByFetch = (status: number): boolean => !RETRIABLE_STATUS_CODES.includes(status)
 
@@ -320,6 +323,11 @@ export const bouncedSuppressed: InvariantDefinition = {
     },
 }
 
+export const truthGapOf = (truth: readonly TruthRecord[], truthFrom: number): string | undefined => {
+    const gap = truth.findIndex(({ seq }, i) => seq !== truthFrom + i + 1)
+    return gap < 0 ? undefined : `the truth skips from seq ${truth[gap - 1]?.seq ?? truthFrom} to ${truth[gap].seq}`
+}
+
 const runOf = (unitId: string): string => unitId.slice(0, unitId.lastIndexOf('-'))
 
 function unjudgedNoLoss({ journal, truth, boundary }: JudgeEvidence): string | undefined {
@@ -329,9 +337,9 @@ function unjudgedNoLoss({ journal, truth, boundary }: JudgeEvidence): string | u
     if (boundary.unsettled !== undefined) {
         return boundary.unsettled
     }
-    const gap = truth.findIndex(({ seq }, i) => seq !== boundary.truthFrom + i + 1)
-    if (gap >= 0) {
-        return `the truth skips from seq ${truth[gap - 1]?.seq ?? boundary.truthFrom} to ${truth[gap].seq}`
+    const gap = truthGapOf(truth, boundary.truthFrom)
+    if (gap !== undefined) {
+        return gap
     }
     if (boundary.unobserved.length > 0) {
         return boundary.unobserved.join('; ')
@@ -368,6 +376,9 @@ function boundsOf({ answer, followUp, expect }: JournalEntry, actionId: string, 
     const flows = followUp !== undefined && 'accepted' in followUp && followUp.accepted ? 2 : 1
     return { min: flows, max: flows }
 }
+
+export const owedOf = (journal: readonly JournalEntry[], actionId: string, horizonAt: number): number =>
+    journal.reduce((sum, entry) => sum + boundsOf(entry, actionId, horizonAt).min, 0)
 
 type Effect = { recipient: string; flowId?: string; request: DeliveryRecord }
 

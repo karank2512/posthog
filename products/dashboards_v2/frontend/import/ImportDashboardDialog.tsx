@@ -12,7 +12,7 @@ import {
     Textarea,
 } from '@posthog/quill'
 
-import type { Dashboard } from '../dashboard/dashboardTypes'
+import type { Dashboard } from '../dashboard/document/dashboardTypes'
 import { importDashboard } from './importDashboard'
 import { ImportReportSummary } from './ImportReportSummary'
 
