@@ -41,6 +41,11 @@ describe('importDashboard', () => {
     test.each([
         ['not JSON', 'dashboard', "This isn't JSON"],
         ['JSON of another tool', '{"widgets": []}', "doesn't look like"],
+        [
+            'a board too large to save',
+            JSON.stringify({ panels: [{ type: 'text', title: 'Notes', options: { content: 'é'.repeat(200_000) } }] }),
+            'too large to save',
+        ],
     ])('explains input it can not read: %s', (_name, text, error) => {
         expect(importDashboard(text)).toEqual({ error: expect.stringContaining(error) })
     })

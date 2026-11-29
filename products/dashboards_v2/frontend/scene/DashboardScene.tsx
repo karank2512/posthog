@@ -172,7 +172,15 @@ function DashboardV2(): JSX.Element {
                 }
             />
             <SaveConflictDialog />
-            <ImportDashboardDialog open={importing} onClose={() => setImporting(false)} onOpenBoard={openDashboard} />
+            <ImportDashboardDialog
+                open={importing}
+                onClose={() => setImporting(false)}
+                onOpenBoard={(imported) => {
+                    openDashboard(imported)
+                    // A time range picked on the last board would hide the one the import saved.
+                    timeRange?.onChange(undefined)
+                }}
+            />
         </ChartThemeProvider>
     )
 }
