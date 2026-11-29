@@ -9,11 +9,28 @@ export type { ImportResult } from './importReport'
 
 // The boards API refuses a larger document, measured as Python's `json.dumps` writes it, and so every autosave would fail.
 const MAX_BOARD_SPEC_BYTES = 1_000_000
+// Postgres can't store either in jsonb, so the boards API refuses a document holding one.
+const NUL = /\u0000/
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 
-function savedSize(result: ImportResult): number {
-    const json = JSON.stringify(saveDashboard(result.dashboard))
+/** Why the boards API would refuse to save the board, as its `check_size` and `check_storable` do. */
+function saveProblem(result: ImportResult): string | null {
+    let unstorable = false
+    const json = JSON.stringify(saveDashboard(result.dashboard), (key: string, value: unknown) => {
+        for (const text of typeof value === 'string' ? [key, value] : [key]) {
+            unstorable ||= NUL.test(text) || LONE_SURROGATE.test(text)
+        }
+        return value
+    })
+    if (unstorable) {
+        return "This board contains a character that can't be saved, such as a null character. Remove it from the export and try again."
+    }
     // `json.dumps` writes each UTF-16 unit above ASCII as a six-character `\uXXXX` escape.
-    return json.length + 5 * (json.match(/[^\x00-\x7f]/g)?.length ?? 0)
+    const size = json.length + 5 * (json.match(/[^\x00-\x7f]/g)?.length ?? 0)
+    if (size > MAX_BOARD_SPEC_BYTES) {
+        return 'This board is too large to save. Remove some text panels or tiles from the export and try again.'
+    }
+    return null
 }
 
 /**
@@ -30,12 +47,8 @@ export function importDashboard(text: string): ImportResult | { error: string } 
     if (problem) {
         return { error: `This board can't be opened: ${problem.path}: ${problem.message}` }
     }
-    if (savedSize(result) > MAX_BOARD_SPEC_BYTES) {
-        return {
-            error: 'This board is too large to save. Remove some text panels or tiles from the export and try again.',
-        }
-    }
-    return result
+    const unsaveable = saveProblem(result)
+    return unsaveable ? { error: unsaveable } : result
 }
 
 function convert(text: string): ImportResult | { error: string } {

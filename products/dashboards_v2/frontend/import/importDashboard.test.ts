@@ -46,6 +46,16 @@ describe('importDashboard', () => {
             JSON.stringify({ panels: [{ type: 'text', title: 'Notes', options: { content: 'é'.repeat(200_000) } }] }),
             'too large to save',
         ],
+        [
+            'a null character',
+            JSON.stringify({ panels: [{ type: 'text', title: 'Notes', options: { content: 'a\u0000b' } }] }),
+            "can't be saved",
+        ],
+        [
+            'an unpaired surrogate',
+            JSON.stringify({ panels: [{ type: 'text', title: 'Notes', options: { content: 'a\ud800b' } }] }),
+            "can't be saved",
+        ],
     ])('explains input it can not read: %s', (_name, text, error) => {
         expect(importDashboard(text)).toEqual({ error: expect.stringContaining(error) })
     })
