@@ -835,9 +835,16 @@ def queue_person_event_deletion(
 
 
 def queue_event_deletion_by_uuid(team_id: int, person_uuids: builtins.list[str], *, actor: User | None) -> None:
-    """Queue event deletion for persons that may have no persons-DB row, because the rows only need the uuid."""
+    """Queue event deletion for persons that may have no persons-DB row, because the rows only need the uuid.
+
+    A repeat request re-queues only a deletion whose previous pass was verified. A pending row is left unchanged:
+    it already covers events up to its own cutoff, so the repeat does not extend that cutoff. Moving the cutoff
+    forward can keep the row behind the deletes job watermark. Re-queueing keeps the original created_by because
+    the row is the only attribution for an event-only deletion and there is no history table.
+    """
     if not person_uuids:
         return
+    requested_at = timezone.now()
     AsyncDeletion.objects.bulk_create(
         [
             AsyncDeletion(
@@ -849,6 +856,16 @@ def queue_event_deletion_by_uuid(team_id: int, person_uuids: builtins.list[str],
             for person_uuid in person_uuids
         ],
         ignore_conflicts=True,
+    )
+    AsyncDeletion.objects.filter(
+        deletion_type=DeletionType.Person,
+        team_id=team_id,
+        key__in=person_uuids,
+        delete_verified_at__isnull=False,
+        created_at__lt=requested_at,
+    ).update(
+        delete_verified_at=None,
+        created_at=requested_at,
     )
 
 

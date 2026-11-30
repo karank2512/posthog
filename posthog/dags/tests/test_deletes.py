@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -9,6 +9,7 @@ import time_machine
 from unittest.mock import Mock, patch
 
 from django.conf import settings as django_settings
+from django.db import connection
 from django.test import override_settings
 
 import dagster
@@ -61,6 +62,7 @@ from posthog.models.event.sql import EVENTS_DATA_TABLE, EVENTS_JSON_DATA_TABLE
 from posthog.models.events_plan_deletion import TeamEventsPlanDeletion, cleanup_date, next_pass_on
 from posthog.models.events_retention_config import TeamEventsRetentionConfig
 from posthog.models.organization import Organization
+from posthog.models.person.bulk_delete import queue_event_deletion_by_uuid
 from posthog.models.person.sql import PERSON_DISTINCT_ID_OVERRIDES_TABLE
 from posthog.models.team import Team
 from posthog.models.team.event_retention import EVENTS_DATA_RETENTION_FLAG
@@ -1651,6 +1653,188 @@ def test_marking_proceeds_when_the_check_does_not_come_back_clean(unswept: dict)
         )
 
     assert resources.pending_deletions_dictionary is dictionary
+
+
+@pytest.mark.django_db
+def test_verification_leaves_a_person_requeued_after_the_snapshot_cutoff_pending() -> None:
+    cutoff = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    first_requested_at = cutoff - timedelta(minutes=1)
+    first_verified_at = cutoff + timedelta(seconds=30)
+    requeued_at = cutoff + timedelta(minutes=1)
+    verified_at = requeued_at + timedelta(minutes=1)
+
+    with time_machine.travel(first_requested_at, tick=False):
+        requeued_person = AsyncDeletion.objects.create(
+            deletion_type=DeletionType.Person,
+            team_id=424242,
+            key=str(UUID(int=1)),
+        )
+    with time_machine.travel(cutoff, tick=False):
+        pending_person = AsyncDeletion.objects.create(
+            deletion_type=DeletionType.Person,
+            team_id=424242,
+            key=str(UUID(int=2)),
+        )
+    with time_machine.travel(requeued_at, tick=False):
+        team_deletion = AsyncDeletion.objects.create(
+            deletion_type=DeletionType.Team,
+            team_id=424242,
+            key="424242",
+        )
+    AsyncDeletion.objects.filter(id=requeued_person.id).update(delete_verified_at=first_verified_at)
+    AsyncDeletion.objects.filter(id=requeued_person.id).update(delete_verified_at=None, created_at=requeued_at)
+
+    cluster = Mock()
+    cluster.any_host_by_role.return_value.result.return_value = [
+        (requeued_person.id,),
+        (pending_person.id,),
+        (team_deletion.id,),
+    ]
+    cluster.any_host.return_value.result.return_value = None
+    dictionary = PendingDeletesDictionary(source=PendingDeletesTable(timestamp=cutoff))
+
+    with time_machine.travel(verified_at, tick=False):
+        with patch("posthog.dags.deletes._count_unswept_rows", return_value={}):
+            mark_deletions_verified(
+                build_op_context(),
+                [target.data_table for target in PERSONAL_DATA_TARGETS],
+                DeleteConfig(),
+                cluster,
+                dictionary,
+                AdhocEventDeletesDictionary(source=AdhocEventDeletesTable()),
+            )
+
+    requeued_person.refresh_from_db()
+    pending_person.refresh_from_db()
+    team_deletion.refresh_from_db()
+    assert requeued_person.delete_verified_at is None
+    assert requeued_person.created_at == requeued_at
+    assert pending_person.delete_verified_at == verified_at
+    assert team_deletion.delete_verified_at == verified_at
+
+
+@pytest.mark.django_db
+def test_verification_does_not_overwrite_an_already_verified_person() -> None:
+    cutoff = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    requested_at = cutoff - timedelta(minutes=1)
+    first_verified_at = cutoff + timedelta(seconds=30)
+    verified_at = cutoff + timedelta(minutes=1)
+
+    with time_machine.travel(requested_at, tick=False):
+        already_verified_person = AsyncDeletion.objects.create(
+            deletion_type=DeletionType.Person,
+            team_id=424242,
+            key=str(UUID(int=3)),
+        )
+    AsyncDeletion.objects.filter(id=already_verified_person.id).update(delete_verified_at=first_verified_at)
+
+    cluster = Mock()
+    cluster.any_host_by_role.return_value.result.return_value = [(already_verified_person.id,)]
+    cluster.any_host.return_value.result.return_value = None
+    dictionary = PendingDeletesDictionary(source=PendingDeletesTable(timestamp=cutoff))
+
+    with time_machine.travel(verified_at, tick=False):
+        with patch("posthog.dags.deletes._count_unswept_rows", return_value={}):
+            mark_deletions_verified(
+                build_op_context(),
+                [target.data_table for target in PERSONAL_DATA_TARGETS],
+                DeleteConfig(),
+                cluster,
+                dictionary,
+                AdhocEventDeletesDictionary(source=AdhocEventDeletesTable()),
+            )
+
+    already_verified_person.refresh_from_db()
+    assert already_verified_person.delete_verified_at == first_verified_at
+
+
+@pytest.mark.django_db
+def test_verification_verifies_a_snapshot_id_only_once() -> None:
+    cutoff = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    requested_at = cutoff - timedelta(minutes=1)
+    verified_at = cutoff + timedelta(minutes=1)
+
+    with time_machine.travel(requested_at, tick=False):
+        person_deletion = AsyncDeletion.objects.create(
+            deletion_type=DeletionType.Person,
+            team_id=424242,
+            key=str(UUID(int=4)),
+        )
+    updated_row_counts: list[int] = []
+
+    def count_updated_rows(
+        execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]
+    ) -> Any:
+        result = execute(sql, params, many, context)
+        if sql.startswith(f'UPDATE "{AsyncDeletion._meta.db_table}"'):
+            updated_row_counts.append(context["cursor"].rowcount)
+        return result
+
+    # Negative filler ids need no rows and push the second copy past the first 10,000-id update chunk.
+    filler_ids = range(-9999, 0)
+    snapshot_ids = [person_deletion.id, *filler_ids, person_deletion.id]
+    cluster = Mock()
+    cluster.any_host_by_role.return_value.result.return_value = [(snapshot_id,) for snapshot_id in snapshot_ids]
+    cluster.any_host.return_value.result.return_value = None
+    dictionary = PendingDeletesDictionary(source=PendingDeletesTable(timestamp=cutoff))
+
+    with connection.execute_wrapper(count_updated_rows):
+        with time_machine.travel(verified_at, tick=False):
+            with patch("posthog.dags.deletes._count_unswept_rows", return_value={}):
+                mark_deletions_verified(
+                    build_op_context(),
+                    [target.data_table for target in PERSONAL_DATA_TARGETS],
+                    DeleteConfig(),
+                    cluster,
+                    dictionary,
+                    AdhocEventDeletesDictionary(source=AdhocEventDeletesTable()),
+                )
+
+    person_deletion.refresh_from_db()
+    assert person_deletion.delete_verified_at == verified_at
+    assert sum(updated_row_counts) == 1
+
+
+@pytest.mark.django_db
+def test_verification_leaves_a_person_requeued_by_the_helper_pending_with_a_naive_cutoff() -> None:
+    cutoff = datetime(2026, 9, 1, 0, 0)
+    first_requested_at = datetime(2026, 8, 31, 23, 59, tzinfo=UTC)
+    first_verified_at = datetime(2026, 9, 1, 0, 0, 30, tzinfo=UTC)
+    requeued_at = datetime(2026, 9, 1, 0, 1, tzinfo=UTC)
+    verified_at = datetime(2026, 9, 1, 0, 2, tzinfo=UTC)
+    person_uuid = str(UUID(int=5))
+
+    with time_machine.travel(first_requested_at, tick=False):
+        queue_event_deletion_by_uuid(424242, [person_uuid], actor=None)
+    person_deletion = AsyncDeletion.objects.get(
+        deletion_type=DeletionType.Person,
+        team_id=424242,
+        key=person_uuid,
+    )
+    stale_snapshot_ids = [(person_deletion.id,)]
+    AsyncDeletion.objects.filter(id=person_deletion.id).update(delete_verified_at=first_verified_at)
+    with time_machine.travel(requeued_at, tick=False):
+        queue_event_deletion_by_uuid(424242, [person_uuid], actor=None)
+
+    cluster = Mock()
+    cluster.any_host_by_role.return_value.result.return_value = stale_snapshot_ids
+    cluster.any_host.return_value.result.return_value = None
+    dictionary = PendingDeletesDictionary(source=PendingDeletesTable(timestamp=cutoff))
+
+    with time_machine.travel(verified_at, tick=False):
+        with patch("posthog.dags.deletes._count_unswept_rows", return_value={}):
+            mark_deletions_verified(
+                build_op_context(),
+                [target.data_table for target in PERSONAL_DATA_TARGETS],
+                DeleteConfig(),
+                cluster,
+                dictionary,
+                AdhocEventDeletesDictionary(source=AdhocEventDeletesTable()),
+            )
+
+    person_deletion.refresh_from_db()
+    assert person_deletion.delete_verified_at is None
+    assert person_deletion.created_at == requeued_at
 
 
 @pytest.mark.parametrize(

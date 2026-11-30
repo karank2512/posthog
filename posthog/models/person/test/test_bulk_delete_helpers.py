@@ -1,7 +1,8 @@
 import contextlib
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import time_machine
 from posthog.test.base import BaseTest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,6 +25,7 @@ from posthog.models.person.bulk_delete import (
     _start_recording_workflows,
     delete_persons_profile,
     process_queued_person_deletion,
+    queue_event_deletion_by_uuid,
     queue_person_event_deletion,
     queue_person_recording_deletion,
     resolve_persons_for_deletion,
@@ -94,6 +96,10 @@ class ResolvePersonsTests(BaseTest):
         assert resolve_persons_for_deletion(self.team.pk, uuids=None, distinct_ids=None) == []
 
 
+FIRST_REQUESTED_AT = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+SECOND_REQUESTED_AT = FIRST_REQUESTED_AT + timedelta(minutes=1)
+
+
 class QueueEventDeletionTests(BaseTest):
     def test_creates_one_async_deletion_per_person(self):
         p = create_person(team=self.team, distinct_ids=["a"], properties={})
@@ -105,11 +111,155 @@ class QueueEventDeletionTests(BaseTest):
             == 1
         )
 
-    def test_ignores_duplicate_queueing(self):
+    def test_does_not_duplicate_an_existing_deletion(self) -> None:
         p = create_person(team=self.team, distinct_ids=["a"], properties={})
         queue_person_event_deletion(self.team.pk, [p], actor=self.user)
         queue_person_event_deletion(self.team.pk, [p], actor=self.user)
         assert AsyncDeletion.objects.filter(team_id=self.team.pk).count() == 1
+
+    def test_requeueing_a_verified_deletion_requeues_it_with_the_new_cutoff(self) -> None:
+        p = create_person(team=self.team, distinct_ids=["a"], properties={})
+
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=self.user)
+        AsyncDeletion.objects.filter(team_id=self.team.pk, key=str(p.uuid)).update(
+            delete_verified_at=FIRST_REQUESTED_AT
+        )
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=self.user)
+
+        assert AsyncDeletion.objects.filter(team_id=self.team.pk).count() == 1
+        deletion = AsyncDeletion.objects.get(team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(p.uuid))
+        assert deletion.delete_verified_at is None
+        assert deletion.created_at == SECOND_REQUESTED_AT
+
+    def test_requeueing_a_pending_deletion_leaves_it_untouched(self) -> None:
+        p = create_person(team=self.team, distinct_ids=["a"], properties={})
+
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=self.user)
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=None)
+
+        assert AsyncDeletion.objects.filter(team_id=self.team.pk).count() == 1
+        deletion = AsyncDeletion.objects.get(team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(p.uuid))
+        assert deletion.delete_verified_at is None
+        assert deletion.created_at == FIRST_REQUESTED_AT
+        assert deletion.created_by_id == self.user.pk
+
+    def test_a_mixed_request_creates_a_new_row_and_requeues_the_verified_one(self) -> None:
+        existing = create_person(team=self.team, distinct_ids=["existing"], properties={})
+        new = create_person(team=self.team, distinct_ids=["new"], properties={})
+
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [existing], actor=self.user)
+        AsyncDeletion.objects.filter(team_id=self.team.pk, key=str(existing.uuid)).update(
+            delete_verified_at=FIRST_REQUESTED_AT
+        )
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [existing, new], actor=self.user)
+
+        assert AsyncDeletion.objects.filter(team_id=self.team.pk).count() == 2
+        existing_deletion = AsyncDeletion.objects.get(
+            team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(existing.uuid)
+        )
+        assert existing_deletion.delete_verified_at is None
+        assert existing_deletion.created_at == SECOND_REQUESTED_AT
+        new_deletion = AsyncDeletion.objects.get(
+            team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(new.uuid)
+        )
+        assert new_deletion.delete_verified_at is None
+        assert new_deletion.created_at == SECOND_REQUESTED_AT
+        assert new_deletion.created_by_id == self.user.pk
+
+    def test_requeueing_leaves_other_verified_deletions_in_the_team_verified(self) -> None:
+        requeued = create_person(team=self.team, distinct_ids=["requeued"], properties={})
+        untouched = create_person(team=self.team, distinct_ids=["untouched"], properties={})
+
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [requeued, untouched], actor=self.user)
+        AsyncDeletion.objects.filter(team_id=self.team.pk).update(delete_verified_at=FIRST_REQUESTED_AT)
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [requeued], actor=self.user)
+
+        requeued_deletion = AsyncDeletion.objects.get(
+            team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(requeued.uuid)
+        )
+        assert requeued_deletion.delete_verified_at is None
+        assert requeued_deletion.created_at == SECOND_REQUESTED_AT
+        untouched_deletion = AsyncDeletion.objects.get(
+            team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(untouched.uuid)
+        )
+        assert untouched_deletion.delete_verified_at == FIRST_REQUESTED_AT
+        assert untouched_deletion.created_at == FIRST_REQUESTED_AT
+
+    def test_requeueing_leaves_another_teams_row_untouched(self) -> None:
+        p = create_person(team=self.team, distinct_ids=["a"], properties={})
+        other_team = self.create_sibling_environment(name="other team")
+        other_key = str(uuid4())
+
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=self.user)
+            AsyncDeletion.objects.create(
+                deletion_type=DeletionType.Person,
+                team_id=other_team.pk,
+                key=other_key,
+                created_by=self.user,
+            )
+        AsyncDeletion.objects.filter(key__in=[str(p.uuid), other_key]).update(delete_verified_at=FIRST_REQUESTED_AT)
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_event_deletion_by_uuid(self.team.pk, [str(p.uuid), other_key], actor=self.user)
+
+        deletion = AsyncDeletion.objects.get(team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(p.uuid))
+        assert deletion.delete_verified_at is None
+        assert deletion.created_at == SECOND_REQUESTED_AT
+        other_deletion = AsyncDeletion.objects.get(
+            team_id=other_team.pk, deletion_type=DeletionType.Person, key=other_key
+        )
+        assert other_deletion.delete_verified_at == FIRST_REQUESTED_AT
+        assert other_deletion.created_at == FIRST_REQUESTED_AT
+        assert other_deletion.created_by_id == self.user.pk
+
+    def test_requeueing_preserves_created_by_whether_the_repeat_has_a_user_or_not(self) -> None:
+        other_user = self._create_user("other-user@example.com")
+        requeued_with_user = create_person(team=self.team, distinct_ids=["requeued-with-user"], properties={})
+        requeued_without_user = create_person(team=self.team, distinct_ids=["requeued-without-user"], properties={})
+
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [requeued_with_user, requeued_without_user], actor=self.user)
+        AsyncDeletion.objects.filter(team_id=self.team.pk).update(delete_verified_at=FIRST_REQUESTED_AT)
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [requeued_with_user], actor=other_user)
+            queue_person_event_deletion(self.team.pk, [requeued_without_user], actor=None)
+
+        with_user_deletion = AsyncDeletion.objects.get(
+            team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(requeued_with_user.uuid)
+        )
+        assert with_user_deletion.delete_verified_at is None
+        assert with_user_deletion.created_at == SECOND_REQUESTED_AT
+        assert with_user_deletion.created_by_id == self.user.pk
+        without_user_deletion = AsyncDeletion.objects.get(
+            team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(requeued_without_user.uuid)
+        )
+        assert without_user_deletion.delete_verified_at is None
+        assert without_user_deletion.created_at == SECOND_REQUESTED_AT
+        assert without_user_deletion.created_by_id == self.user.pk
+
+    def test_an_older_repeat_request_does_not_move_the_cutoff_backwards(self) -> None:
+        p = create_person(team=self.team, distinct_ids=["a"], properties={})
+
+        with time_machine.travel(SECOND_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=self.user)
+        AsyncDeletion.objects.filter(team_id=self.team.pk, key=str(p.uuid)).update(
+            delete_verified_at=SECOND_REQUESTED_AT
+        )
+        with time_machine.travel(FIRST_REQUESTED_AT, tick=False):
+            queue_person_event_deletion(self.team.pk, [p], actor=self.user)
+
+        assert AsyncDeletion.objects.filter(team_id=self.team.pk).count() == 1
+        deletion = AsyncDeletion.objects.get(team_id=self.team.pk, deletion_type=DeletionType.Person, key=str(p.uuid))
+        assert deletion.delete_verified_at == SECOND_REQUESTED_AT
+        assert deletion.created_at == SECOND_REQUESTED_AT
 
 
 class DeletePersonsProfileTests(BaseTest):

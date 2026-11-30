@@ -1309,8 +1309,18 @@ def mark_deletions_verified(
             Query(f"SELECT id FROM {pending_deletions_dictionary.source.qualified_name}"), node_role=NodeRole.DATA
         ).result()
     ]
+    snapshot_cutoff = pending_deletions_dictionary.source.timestamp
     for chunk in chunked(deletion_ids, n=10000):
-        AsyncDeletion.objects.filter(id__in=chunk).update(delete_verified_at=now)
+        # A reused snapshot table is never truncated, so its ids can name rows an earlier run already
+        # verified. Updating only still-pending rows preserves the first verification time.
+        # Person deletion scope ends at created_at, unlike Team and Event scope, so a row whose created_at
+        # is after the snapshot cutoff belongs to a request window the snapshot sweep did not cover.
+        # Re-queueing writes the request time from the web clock to created_at. The cutoff is ClickHouse
+        # min(_timestamp), so this guard is correct only if that watermark is earlier than the web clock
+        # when the row is re-queued.
+        AsyncDeletion.objects.filter(id__in=chunk, delete_verified_at__isnull=True).exclude(
+            deletion_type=DeletionType.Person, created_at__gt=snapshot_cutoff
+        ).update(delete_verified_at=now)
 
     # Mark adhoc event deletes as verified
     def mark_adhoc_event_deletes_done(client: Client) -> None:

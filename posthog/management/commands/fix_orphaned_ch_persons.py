@@ -148,8 +148,7 @@ def run(options) -> None:
         return
     erasure = plan_orphan_data_erasure(team_id, uuids, with_recordings=delete_recordings)
     _log_erasure(team_id, erasure)
-    # Queued first because it is one idempotent insert, so a failure to start a recording workflow still leaves the
-    # events queued.
+    # Queued first so a failure to start a recording workflow still leaves the events queued.
     if delete_events:
         queue_event_deletion_by_uuid(team_id, erasure.person_uuids, actor=None)
     if delete_recordings:
